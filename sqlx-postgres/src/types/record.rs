@@ -1,4 +1,4 @@
-use sqlx_core::bytes::Buf;
+use sqlx_core::bytes::{Buf, Bytes};
 
 use crate::decode::Decode;
 use crate::encode::Encode;
@@ -7,7 +7,10 @@ use crate::type_info::TypeInfo;
 use crate::type_info::{PgType, PgTypeKind};
 use crate::types::Oid;
 use crate::types::Type;
-use crate::{PgArgumentBuffer, PgTypeInfo, PgValueFormat, PgValueRef, Postgres};
+use crate::{PgArgumentBuffer, PgTypeInfo, PgValue, PgValueFormat, PgValueRef, Postgres};
+use sqlx_core::Either;
+use sqlx_core::value::Value;
+use sqlx_core::error::UnexpectedNullError;
 
 #[doc(hidden)]
 pub struct PgRecordEncoder<'a> {
@@ -54,12 +57,21 @@ impl<'a> PgRecordEncoder<'a> {
     }
 }
 
+// Need this because of the Text/Binary divergence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Iteration {
+    Elements(u32),
+    // false when iteration has elements remaining, true otherwise.
+    UntilFinal(bool),
+}
+
 #[doc(hidden)]
 pub struct PgRecordDecoder<'r> {
     buf: &'r [u8],
     typ: PgTypeInfo,
     fmt: PgValueFormat,
     ind: usize,
+    iteration: Iteration,
 }
 
 impl<'r> PgRecordDecoder<'r> {
@@ -69,22 +81,24 @@ impl<'r> PgRecordDecoder<'r> {
         let mut buf = value.as_bytes()?;
         let typ = value.type_info;
 
-        match fmt {
+        let iteration = match fmt {
             PgValueFormat::Binary => {
-                let _len = buf.get_u32();
+                Iteration::Elements(buf.get_u32())
             }
 
             PgValueFormat::Text => {
                 // remove the enclosing `(` .. `)`
                 buf = &buf[1..(buf.len() - 1)];
+                Iteration::UntilFinal(false)
             }
-        }
+        };
 
         Ok(Self {
             buf,
             fmt,
             typ,
             ind: 0,
+            iteration,
         })
     }
 
@@ -97,16 +111,25 @@ impl<'r> PgRecordDecoder<'r> {
             return Err(format!("no field `{0}` found on record", self.ind).into());
         }
 
-        match self.fmt {
-            PgValueFormat::Binary => {
+        let next_pg_value = self.try_next_pg_value()?;
+        match next_pg_value {
+            Some(Either::Left(pg_value)) => Ok(T::decode(pg_value.as_ref())?),
+            Some(Either::Right(pg_value_ref)) => Ok(T::decode(pg_value_ref)?),
+            // This conforms to the existing pattern of the decoding of a record
+            // being driven by the fields in a generated Decode macro.
+            None => Err(UnexpectedNullError.into()),
+        }
+    }
+
+    pub fn try_next_pg_value(&mut self) -> Result<Option<Either<PgValue, PgValueRef<'r>>>, BoxDynError>
+    {
+        match (self.fmt, self.iteration) {
+            (PgValueFormat::Binary, Iteration::Elements(elements_len)) => {
+                if self.ind >= elements_len as usize {
+                    return Ok(None);
+                }
                 let element_type_oid = Oid(self.buf.get_u32());
                 let element_type_opt = self.find_type_info(&self.typ, element_type_oid)?;
-
-                if let Some(ty) = &element_type_opt {
-                    if !ty.is_null() && !T::compatible(ty) {
-                        return Err(mismatched_types::<Postgres, T>(ty));
-                    }
-                }
 
                 let element_type =
                     element_type_opt
@@ -114,10 +137,13 @@ impl<'r> PgRecordDecoder<'r> {
 
                 self.ind += 1;
 
-                T::decode(PgValueRef::get(&mut self.buf, self.fmt, element_type)?)
+                let non_null = PgValueRef::get(&mut self.buf, self.fmt, element_type)
+                    .inspect_err(|e| println!("in try_next_pg_value {e:?}"))?;
+                Ok(Some(Either::Right(non_null)))
             }
 
-            PgValueFormat::Text => {
+            (PgValueFormat::Text, Iteration::UntilFinal(true)) => Ok(None),
+            (PgValueFormat::Text, Iteration::UntilFinal(false)) => {
                 let mut element = String::new();
                 let mut quoted = false;
                 let mut in_quotes = false;
@@ -158,25 +184,30 @@ impl<'r> PgRecordDecoder<'r> {
                     prev_ch = ch;
                 }
 
+                if self.buf.is_empty() {
+                    self.iteration = Iteration::UntilFinal(true);
+                }
+
                 let buf = if element.is_empty() && !quoted {
                     // completely empty input means NULL
                     None
                 } else {
-                    Some(element.as_bytes())
+                    Some(Bytes::from_owner(element))
                 };
 
                 // NOTE: we do not call [`accepts`] or give a chance to from a user as
                 //       TEXT sequences are not strongly typed
 
-                T::decode(PgValueRef {
+                Ok(Some(Either::Left(PgValue {
                     // NOTE: We pass `0` as the type ID because we don't have a reasonable value
                     //       we could use.
                     type_info: PgTypeInfo::with_oid(Oid(0)),
                     format: self.fmt,
-                    value: buf,
-                    row: None,
-                })
+                    value: buf.map(|b| b.into()),
+                })))
             }
+
+            other => Err(format!("{other:?} does not make sense").into())
         }
     }
 
